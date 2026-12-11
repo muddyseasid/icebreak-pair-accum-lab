@@ -54,6 +54,7 @@ hull_escort_align     floe_drift_arbiter           |
 ### 3.3 规范键成对补偿折叠与定标累加 (`convoy_rank_merge`)
 - 每个有效航段贡献先映射为规范键有序项，通过误差补偿二元求和二叉树执行成对折叠，并在 `ShardAccumulator` 内维护基于固定锚点与定标高精度整数（`10^12` 尺度）的一阶、二阶及梯度累加槽位。
 - 由于定标整数加法同时满足精确结合律与交换律，逐条、微批、合批、乱序与任意分片合并均得到完全一致的统计矩与梯度和；同时支持对迟到船期贡献执行精确减法撤回。
+- 航道加权优先级以定标整数一阶和（`scaled_priority_sum`）累计并据此求均，保证撤回时精确可逆；撤回后发布的优先级与名次与该批次剔除后的整批重算逐字段一致。
 - 累加器仅按航道桶维护常数级状态，整体流式处理内存严格保持 O(N) 线性增长，不保留二次方历史缓存。
 
 ### 3.4 最大值平移权重与离群隔离 (`floe_drift_arbiter`)
@@ -67,7 +68,9 @@ hull_escort_align     floe_drift_arbiter           |
 ### 3.6 SQLite WAL 事务与检查点 (`polar_epoch_store`)
 - 开启 `PRAGMA journal_mode=WAL` 与 `busy_timeout`，所有写入操作包裹在 `BEGIN IMMEDIATE` 事务内。
 - 规则发布与检查点保存均执行 `expected_version` / `expected_revision` 乐观锁比对，冲突时抛出 `VersionConflictError`。
-- 批次提交以 `batch_key` 作为唯一幂等键，重复重放不重复记账；支持幂等撤回与原子回滚至历史规则版本。
+- 批次提交以 `batch_key` 作为唯一幂等键，重复重放不重复记账；已撤回批次或其撤回航段的重传以 `batch_retracted` 拒收；支持幂等撤回与原子回滚至历史规则版本。
+- 检查点持久化精确航道累计与待提交梯度快照。服务重启时从生效版本最新检查点恢复航道累计、权重与步数；回滚时从目标版本检查点恢复对应累计，避免「重启/回滚丢航道累计」。
+- 撤回采用受限快照预算：仅为最近 `max_retract_cache` 个且在 `retraction_window_s` 时间窗内的批次保留逐航段逆操作快照（落库 `retraction_snapshots`），超限或超时后撤回返回 `retraction_unavailable` 而非产生偏差状态；提交记录与撤回航段键廉价保留，用于拒收重传。
 
 ## 4. Phase-2 演进预留
 

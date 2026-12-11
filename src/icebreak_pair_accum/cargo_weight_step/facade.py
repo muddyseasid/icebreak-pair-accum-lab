@@ -166,6 +166,29 @@ class CargoWeightStepper:
             updated_weights=self._weights,
         )
 
+    def snapshot(self) -> dict[str, object]:
+        """Exact restorable optimizer state persisted alongside each corridor checkpoint."""
+        return {
+            "step_count": int(self._step_count),
+            "pending_active_count": int(self._pending_active_count),
+            "pending_micro_batches": int(self._pending_micro_batches),
+            "pending_scaled_grads": [int(v) for v in self._pending_scaled_grads],
+        }
+
+    def restore_snapshot(self, payload: dict[str, object] | None) -> None:
+        """Reapply a persisted pending-gradient accumulator for the current epoch."""
+        if not isinstance(payload, dict):
+            return
+        grads = [int(v) for v in payload.get("pending_scaled_grads", (0, 0, 0, 0))]  # type: ignore[union-attr]
+        if len(grads) != GRAD_DIM:
+            grads = [0, 0, 0, 0]
+        self._pending_active_count = max(0, int(payload.get("pending_active_count", 0)))  # type: ignore[arg-type]
+        self._pending_micro_batches = max(0, int(payload.get("pending_micro_batches", 0)))  # type: ignore[arg-type]
+        self._pending_scaled_grads = grads
+        if self._pending_active_count == 0:
+            self._pending_scaled_grads = [0, 0, 0, 0]
+            self._pending_micro_batches = 0
+
     def switch_epoch(
         self,
         rule: PolarEpochRule,

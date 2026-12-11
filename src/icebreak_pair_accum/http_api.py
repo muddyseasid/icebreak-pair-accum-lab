@@ -10,7 +10,13 @@ from urllib.parse import parse_qs, urlparse
 
 from .cargo_weight_step import VersionGuardError
 from .packice_leg_intake import IntakeError
-from .polar_epoch_store import EpochNotFoundError, StoreError, VersionConflictError
+from .polar_epoch_store import (
+    BatchRetractedError,
+    EpochNotFoundError,
+    RetractionUnavailableError,
+    StoreError,
+    VersionConflictError,
+)
 from .workflow import PolarConvoyWorkflow
 
 
@@ -103,10 +109,14 @@ class PolarApiRouter:
             }
         except (IntakeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)}
+        except BatchRetractedError as exc:
+            return HTTPStatus.CONFLICT, {"error": "batch_retracted", "detail": str(exc)}
         except EpochNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "epoch_not_found", "detail": str(exc)}
         except (VersionConflictError, VersionGuardError) as exc:
             return HTTPStatus.CONFLICT, {"error": "version_conflict", "detail": str(exc)}
+        except RetractionUnavailableError as exc:
+            return HTTPStatus.CONFLICT, {"error": "retraction_unavailable", "detail": str(exc)}
         except StoreError as exc:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "store_error", "detail": str(exc)}
 

@@ -150,6 +150,7 @@ class ConvoyRankMerger:
             scaled_grad_sums=(grads[0], grads[1], grads[2], grads[3]),
             max_scaled_logit=merged_max, exp_denom=merged_denom,
             weighted_priority_num=l_acc.weighted_priority_num * scale_l + r_acc.weighted_priority_num * scale_r,
+            scaled_priority_sum=l_acc.scaled_priority_sum + r_acc.scaled_priority_sum,
         )
 
     def reduce_contributions(
@@ -182,6 +183,7 @@ class ConvoyRankMerger:
                     ),
                     max_scaled_logit=item.scaled_logit, exp_denom=1.0,
                     weighted_priority_num=item.target_priority,
+                    scaled_priority_sum=_quantize(item.target_priority),
                 )
                 acc = self.merge_corridor_accumulators(acc, single)
             corridors[corridor] = acc
@@ -204,16 +206,32 @@ class ConvoyRankMerger:
     def retract_contributions(
         self, accumulator: ShardAccumulator, retracted: Sequence[LegContribution]
     ) -> tuple[ShardAccumulator, RetractionDelta]:
-        """Subtract a previously merged late shard's exact scaled contributions."""
+        """Subtract a previously merged late shard's exact scaled contributions.
+
+        Published moments, gradients, and weighted priority are maintained in scaled-integer
+        accumulators, whose addition is associative and exactly invertible, so removing a leg
+        reproduces a full recomputation over the remaining legs exactly. The shifted-max
+        exponential pair is also reversed (renormalized onto the surviving terms) to keep the
+        aggregate internally coherent across subsequent merges.
+        """
         updated = dict(accumulator.corridors)
         retracted_active = 0
         touched: set[str] = set()
         retracted_grads = [0.0, 0.0, 0.0, 0.0]
 
         for item in retracted:
-            if not item.is_eligible or item.corridor not in updated:
+            if item.corridor not in updated:
                 continue
             cur = self._recenter_corridor(updated[item.corridor], item.anchor_kpa)
+            if not item.is_eligible:
+                # Masked/quarantined legs contributed no active state but were counted; remove
+                # those counts so the retracted shard leaves no trace in the published summary.
+                updated[item.corridor] = replace(
+                    cur,
+                    masked_count=max(0, cur.masked_count - (1 if item.is_masked else 0)),
+                    quarantined_count=max(0, cur.quarantined_count - (1 if item.quarantined else 0)),
+                )
+                continue
             if cur.active_count <= 0:
                 continue
             new_count = cur.active_count - 1
@@ -228,12 +246,32 @@ class ConvoyRankMerger:
                 )
             else:
                 grads = tuple(cur.scaled_grad_sums[i] - _quantize(item.gradient[i]) for i in range(GRAD_DIM))
+                # Reverse this leg's exponential term and renormalize the priority numerator
+                # onto the surviving mass; published priority itself uses the exact integer sum.
+                removed_exp = 0.0 if (item.scaled_logit - cur.max_scaled_logit) < -700.0 else math.exp(
+                    item.scaled_logit - cur.max_scaled_logit
+                )
+                remaining_denom = cur.exp_denom - removed_exp
+                if remaining_denom > 1e-15:
+                    remaining_priority = (
+                        cur.weighted_priority_num - item.target_priority * removed_exp
+                    ) / remaining_denom
+                    new_max = cur.max_scaled_logit
+                    new_denom = remaining_denom
+                else:
+                    remaining_priority = 0.0
+                    new_max = 0.0
+                    new_denom = 0.0
                 updated[item.corridor] = replace(
                     cur,
                     active_count=new_count,
                     scaled_sum_d=cur.scaled_sum_d - _quantize(item.shifted_resistance_kpa),
-                    scaled_sum_d2=max(0, cur.scaled_sum_d2 - _quantize(item.shifted_resistance_kpa ** 2)),
+                    scaled_sum_d2=cur.scaled_sum_d2 - _quantize(item.shifted_resistance_kpa ** 2),
                     scaled_grad_sums=(grads[0], grads[1], grads[2], grads[3]),
+                    scaled_priority_sum=cur.scaled_priority_sum - _quantize(item.target_priority),
+                    max_scaled_logit=new_max,
+                    exp_denom=new_denom,
+                    weighted_priority_num=remaining_priority,
                 )
 
         delta = RetractionDelta(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -71,11 +71,29 @@ class EscortCheckpoint:
     corridor_digest: str
     checkpoint_digest: str
     created_ts: int
+    step_count_revision: int = 0
+    corridor_state: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
+        # ``corridor_state`` holds the exact restore payload and is intentionally not published;
+        # callers get materialized ``corridor_stats`` instead, keeping response size bounded.
         data = asdict(self)
         data["weights"] = list(self.weights)
+        data.pop("corridor_state", None)
         return data
+
+
+@dataclass(frozen=True)
+class RetractedLegKey:
+    """Canonical identity of a leg withdrawn by a retracted convoy batch."""
+
+    voyage_id: str
+    leg_seq: int
+    vessel_id: str
+
+    @property
+    def canonical_key(self) -> tuple[str, int, str]:
+        return (self.voyage_id, self.leg_seq, self.vessel_id)
 
 
 @dataclass(frozen=True)

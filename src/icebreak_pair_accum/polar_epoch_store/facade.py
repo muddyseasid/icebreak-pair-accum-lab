@@ -50,7 +50,18 @@ CREATE TABLE IF NOT EXISTS convoy_commits (
 CREATE TABLE IF NOT EXISTS escort_checkpoints (
     revision INTEGER PRIMARY KEY, epoch_id TEXT NOT NULL, step_count INTEGER NOT NULL,
     weights_json TEXT NOT NULL, corridor_stats_json TEXT NOT NULL, corridor_digest TEXT NOT NULL,
-    checkpoint_digest TEXT NOT NULL, created_ts INTEGER NOT NULL
+    checkpoint_digest TEXT NOT NULL, created_ts INTEGER NOT NULL,
+    step_count_revision INTEGER NOT NULL DEFAULT 0, corridor_state_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS retracted_legs (
+    batch_key TEXT NOT NULL, voyage_id TEXT NOT NULL, leg_seq INTEGER NOT NULL,
+    vessel_id TEXT NOT NULL, corridor TEXT NOT NULL, withdrawal_reason TEXT NOT NULL,
+    retracted_ts INTEGER NOT NULL,
+    PRIMARY KEY (batch_key, voyage_id, leg_seq, vessel_id)
+);
+CREATE TABLE IF NOT EXISTS retraction_snapshots (
+    batch_key TEXT PRIMARY KEY, epoch_id TEXT NOT NULL, snapshot_json TEXT NOT NULL,
+    inserted_ts REAL NOT NULL
 );
 """
 
@@ -60,6 +71,21 @@ _INSERT_EPOCH_SQL = (
     " mode, parent_epoch_id, activation_reason, created_ts)"
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
 )
+
+
+class BatchRetractedError(StoreError):
+    """Raised when a batch or leg that was explicitly retracted is submitted again."""
+
+
+class RetractionUnavailableError(StoreError):
+    """Raised when a retraction is accepted but no reversible snapshot is retained."""
+
+    def __init__(self, batch_key: str) -> None:
+        super().__init__(
+            f"Retraction snapshot for batch '{batch_key}' is no longer retained; "
+            "recompute the affected corridor state from committed, non-retracted batches"
+        )
+        self.batch_key = batch_key
 
 
 class PolarEpochStore:
@@ -74,9 +100,25 @@ class PolarEpochStore:
             for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "foreign_keys=ON"):
                 self._conn.execute(f"PRAGMA {pragma};")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_checkpoint_columns()
         with self._immediate_tx() as cur:
             if int(cur.execute("SELECT COUNT(*) AS cnt FROM polar_epochs;").fetchone()["cnt"]) == 0:
                 cur.execute(_INSERT_EPOCH_SQL, self._epoch_params(initial_rule, initial_rule.version, True))
+
+    def _migrate_checkpoint_columns(self) -> None:
+        """Additive migration so databases created before corridor-state restore keep working."""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(escort_checkpoints);").fetchall()
+        }
+        if "step_count_revision" not in existing:
+            self._conn.execute(
+                "ALTER TABLE escort_checkpoints ADD COLUMN step_count_revision INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "corridor_state_json" not in existing:
+            self._conn.execute(
+                "ALTER TABLE escort_checkpoints ADD COLUMN corridor_state_json TEXT NOT NULL DEFAULT '{}';"
+            )
 
     @property
     def db_path(self) -> str:
@@ -129,6 +171,9 @@ class PolarEpochStore:
         )
 
     def _row_to_checkpoint(self, row: sqlite3.Row) -> EscortCheckpoint:
+        keys = row.keys()
+        state_raw = row["corridor_state_json"] if "corridor_state_json" in keys else "{}"
+        step_rev = int(row["step_count_revision"]) if "step_count_revision" in keys else int(row["step_count"])
         return EscortCheckpoint(
             revision=int(row["revision"]), epoch_id=str(row["epoch_id"]),
             step_count=int(row["step_count"]),
@@ -136,6 +181,8 @@ class PolarEpochStore:
             corridor_stats=json.loads(row["corridor_stats_json"]),
             corridor_digest=str(row["corridor_digest"]),
             checkpoint_digest=str(row["checkpoint_digest"]), created_ts=int(row["created_ts"]),
+            step_count_revision=step_rev,
+            corridor_state=json.loads(state_raw) if state_raw else {},
         )
 
     def get_active_epoch(self) -> PolarEpochRule:
@@ -198,8 +245,63 @@ class PolarEpochStore:
             created = cur.execute("SELECT * FROM convoy_commits WHERE batch_key = ?;", (batch_key,)).fetchone()
             return self._row_to_commit(created), False
 
-    def retract_convoy_commit(self, batch_key: str, reason: str = "late_shard_retraction") -> tuple[ConvoyCommitRecord, bool]:
-        """Idempotently mark a previously committed batch as retracted."""
+    def save_retraction_snapshot(
+        self, batch_key: str, epoch_id: str, snapshot: dict[str, Any], max_records: int
+    ) -> None:
+        """Persist an exact per-batch reversal snapshot and prune the oldest beyond the budget.
+
+        Snapshots are the expensive part of retraction (per-leg contribution records), so the
+        retained set is bounded; the cheap commit record and withdrawn-leg keys live elsewhere
+        and are never pruned.
+        """
+        payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT OR REPLACE INTO retraction_snapshots"
+                " (batch_key, epoch_id, snapshot_json, inserted_ts) VALUES (?, ?, ?, ?);",
+                (batch_key, epoch_id, payload, time.time()),
+            )
+            limit = max(1, int(max_records))
+            cur.execute(
+                "DELETE FROM retraction_snapshots WHERE batch_key IN ("
+                " SELECT batch_key FROM retraction_snapshots ORDER BY inserted_ts DESC"
+                " LIMIT -1 OFFSET ?);",
+                (limit,),
+            )
+
+    def get_retraction_snapshot(self, batch_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT snapshot_json FROM retraction_snapshots WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+            return None if row is None else json.loads(row["snapshot_json"])
+
+    def delete_retraction_snapshot(self, batch_key: str) -> None:
+        with self._immediate_tx() as cur:
+            cur.execute("DELETE FROM retraction_snapshots WHERE batch_key = ?;", (batch_key,))
+
+    def get_convoy_commit(self, batch_key: str) -> ConvoyCommitRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM convoy_commits WHERE batch_key = ?;", (batch_key,)).fetchone()
+            return None if row is None else self._row_to_commit(row)
+
+    def find_retracted_leg(
+        self, voyage_id: str, leg_seq: int, vessel_id: str
+    ) -> tuple[str, str] | None:
+        """Return (batch_key, reason) if this canonical leg was explicitly withdrawn."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT batch_key, withdrawal_reason FROM retracted_legs"
+                " WHERE voyage_id = ? AND leg_seq = ? AND vessel_id = ? LIMIT 1;",
+                (voyage_id, int(leg_seq), vessel_id),
+            ).fetchone()
+            return None if row is None else (str(row["batch_key"]), str(row["withdrawal_reason"]))
+
+    def retract_convoy_commit(
+        self, batch_key: str, reason: str = "late_shard_retraction",
+        legs: list[tuple[str, int, str]] | None = None,
+    ) -> tuple[ConvoyCommitRecord, bool]:
+        """Idempotently mark a previously committed batch as retracted and record withdrawn legs."""
         with self._immediate_tx() as cur:
             existing = cur.execute("SELECT * FROM convoy_commits WHERE batch_key = ?;", (batch_key,)).fetchone()
             if existing is None:
@@ -207,19 +309,34 @@ class PolarEpochStore:
             if int(existing["retracted"]) == 1:
                 return self._row_to_commit(existing), True
             cur.execute("UPDATE convoy_commits SET retracted = 1, retract_reason = ? WHERE batch_key = ?;", (reason, batch_key))
+            now = int(time.time())
+            for voyage_id, leg_seq, vessel_id in legs or ():
+                cur.execute(
+                    "INSERT OR REPLACE INTO retracted_legs"
+                    " (batch_key, voyage_id, leg_seq, vessel_id, corridor, withdrawal_reason, retracted_ts)"
+                    " VALUES (?, ?, ?, ?, '', ?, ?);",
+                    (batch_key, voyage_id, int(leg_seq), vessel_id, reason, now),
+                )
             updated = cur.execute("SELECT * FROM convoy_commits WHERE batch_key = ?;", (batch_key,)).fetchone()
             return self._row_to_commit(updated), False
 
     def save_checkpoint(
         self, epoch_id: str, step_count: int, weights: tuple[float, ...],
         corridor_stats: dict[str, dict[str, Any]], expected_revision: int | None = None,
+        corridor_state: dict[str, Any] | None = None, step_count_revision: int | None = None,
     ) -> EscortCheckpoint:
-        """Persist an escort checkpoint with optional optimistic revision checking."""
+        """Persist an escort checkpoint with optional optimistic revision checking.
+
+        ``corridor_state`` carries the exact per-corridor accumulator so a restarted or
+        rolled-back service can restore the effective corridor totals, not just stats.
+        """
         weights_json = json.dumps([round(float(w), 12) for w in weights], separators=(",", ":"))
         corridor_json = json.dumps(corridor_stats, sort_keys=True, separators=(",", ":"))
+        state_json = json.dumps(corridor_state or {}, sort_keys=True, separators=(",", ":"))
         corridor_digest = hashlib.sha256(corridor_json.encode("utf-8")).hexdigest()[:16]
+        revision_of_step = int(step_count if step_count_revision is None else step_count_revision)
         checkpoint_digest = hashlib.sha256(
-            f"{epoch_id}|{step_count}|{weights_json}|{corridor_digest}".encode("utf-8")
+            f"{epoch_id}|{step_count}|{revision_of_step}|{weights_json}|{corridor_digest}".encode("utf-8")
         ).hexdigest()[:16]
 
         with self._immediate_tx() as cur:
@@ -228,8 +345,12 @@ class PolarEpochStore:
                 raise VersionConflictError(f"Checkpoint revision conflict: expected {expected_revision}, actual {current_rev}")
             next_rev = current_rev + 1
             cur.execute(
-                "INSERT INTO escort_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
-                (next_rev, epoch_id, step_count, weights_json, corridor_json, corridor_digest, checkpoint_digest, int(time.time())),
+                "INSERT INTO escort_checkpoints (revision, epoch_id, step_count, weights_json,"
+                " corridor_stats_json, corridor_digest, checkpoint_digest, created_ts,"
+                " step_count_revision, corridor_state_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                (next_rev, epoch_id, step_count, weights_json, corridor_json, corridor_digest,
+                 checkpoint_digest, int(time.time()), revision_of_step, state_json),
             )
             created = cur.execute("SELECT * FROM escort_checkpoints WHERE revision = ?;", (next_rev,)).fetchone()
             return self._row_to_checkpoint(created)
